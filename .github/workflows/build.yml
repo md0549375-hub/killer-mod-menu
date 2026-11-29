@@ -1,0 +1,100 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Sürüm etiketi, örn. v0.1.0 (boş bırakırsan yalnızca derler)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # Paket üretilecek oyun sürümleri (boşlukla ayır). Yeni sürüm doğrulanınca buraya eklenir.
+  SUPPORTED_GAME_VERSIONS: "13.0.8"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Test
+        run: dotnet test tests/Killer.Tests/Killer.Tests.csproj -c Release
+
+      - name: Build
+        run: dotnet build src/Killer.Core/Killer.Core.csproj -c Release -o dist/build
+
+      - name: Meta
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then TAG="$GITHUB_REF_NAME"; else TAG="$INPUT_TAG"; fi
+          if [ -n "$TAG" ] && ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Gecersiz etiket: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Package
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          LABEL="${TAG:-dev-${GITHUB_SHA::7}}"
+          mkdir -p dist/packages
+          for GV in $SUPPORTED_GAME_VERSIONS; do
+            DIR="dist/stage/KillerModMenu-$GV"
+            mkdir -p "$DIR"
+            cp dist/build/Killer.Core.dll "$DIR/"
+            printf '{\n  "mod": "KILLER MOD MENU",\n  "modVersion": "%s",\n  "gameVersion": "%s"\n}\n' "$LABEL" "$GV" > "$DIR/target.json"
+            (cd dist/stage && zip -r -q "../packages/KillerModMenu-$LABEL-sba$GV.zip" "KillerModMenu-$GV")
+          done
+          ls -l dist/packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/packages/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: needs.build.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" dist/*.zip --repo "$REPO" --target "$GITHUB_SHA" \
+              --title "KILLER MOD MENU $TAG" --generate-notes
+          fi
